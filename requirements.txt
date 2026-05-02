@@ -1,0 +1,24 @@
+# Core dependencies
+numpy>=1.24.0
+pandas>=2.0.0
+
+# PyTorch (install first)
+torch
+
+# PyTorch Geometric
+torch-geometric
+
+# ML & Data Science
+scikit-learn>=1.3.0
+scipy>=1.11.0
+
+# Visualization
+matplotlib>=3.7.0
+seaborn>=0.13.0
+
+# Finance & Utilities
+yfinance>=0.2.32
+networkx>=3.1
+optuna>=3.13.0
+tqdm>=4.66.0
+python-dateutil>=2.8.2
