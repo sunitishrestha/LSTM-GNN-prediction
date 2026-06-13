@@ -1,268 +1,380 @@
-"""
-Graph construction utilities for stock correlation networks.
-Builds graphs from S&P 500 stock return correlations and sector information.
-"""
-import numpy as np
-import torch
-from torch_geometric.utils import add_self_loops
-import json
+# =============================================================================
+# graph.py  —  Step 3: Build the company graph (nodes + edges)
+# =============================================================================
+#
+# WHAT THIS FILE DOES (plain English):
+#
+#   A graph has two things:
+#       NODES  = the companies  (AAPL, MSFT, JPM, GS, JNJ)
+#       EDGES  = connections between companies, drawn when their stock
+#                prices are highly correlated
+#
+#   "Correlated" means: when AAPL goes up, MSFT also tends to go up.
+#   We measure this with a number from -1 to +1:
+#       +1.0  = they always move together  (identical twins)
+#        0.0  = no relationship at all
+#       -1.0  = they always move opposite  (rare for stocks)
+#
+#   If correlation > THRESHOLD (e.g. 0.5), we draw an edge.
+#   The edge is BIDIRECTIONAL: AAPL→MSFT and MSFT→AAPL both exist.
+#   This is how the GNN passes information in both directions.
+#
+#   Output (what PyTorch Geometric needs):
+#       edge_index   shape (2, num_edges)  — which nodes are connected
+#       edge_weight  shape (num_edges,)    — how strong each connection is
+#
+# =============================================================================
+
 import os
+import numpy as np
+import pandas as pd
+import pickle
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+
+# ── configuration ─────────────────────────────────────────────────────────────
+
+COMPANIES = ["AAPL", "MSFT", "JPM", "GS", "JNJ"]
+
+# Index numbers for each company (the GNN refers to companies by number, not name)
+COMPANY_INDEX = {ticker: i for i, ticker in enumerate(COMPANIES)}
+# Result: {"AAPL": 0, "MSFT": 1, "JPM": 2, "GS": 3, "JNJ": 4}
+
+# Only draw an edge if correlation is above this threshold
+CORRELATION_THRESHOLD = 0.3   # you can experiment: 0.3 = more edges, 0.7 = fewer
+
+DATA_DIR = "data"
+
+# ── step 1: load processed close prices ───────────────────────────────────────
+
+def load_close_prices(data_dir=DATA_DIR):
+    """
+    Loads the processed CSV files (created by data.py) and returns
+    a DataFrame of daily Close prices for all companies.
+
+    Shape: (num_days, num_companies)
+    """
+    closes = {}
+    for ticker in COMPANIES:
+        path = os.path.join(data_dir, f"{ticker}_processed.csv")
+        if not os.path.exists(path):
+            raise FileNotFoundError(
+                f"Missing {path}. Did you run data.py first?\n"
+                f"Run: python src/data.py"
+            )
+        df = pd.read_csv(path, index_col=0, parse_dates=True)
+        closes[ticker] = df["Close"]
+
+    close_df = pd.DataFrame(closes)   # columns = company tickers
+    print(f"Loaded close prices: {close_df.shape[0]} days × {close_df.shape[1]} companies")
+    return close_df
 
 
-class StockGraphBuilder:
-    """Builds correlation-based graphs between stocks."""
+# ── step 2: compute the correlation matrix ────────────────────────────────────
 
-    @staticmethod
-    def compute_correlation_matrix(returns):
-        """
-        Compute Pearson correlation matrix from stock returns.
+def compute_correlation(close_df, train_ratio=0.70):
+    """
+    Computes correlation between companies using ONLY the training period.
 
-        Args:
-            returns: (num_stocks, seq_len) array of stock returns
+    WHY ONLY TRAINING DATA?
+        If we used the full dataset (including test data), the model would
+        indirectly "see" the future during training — called data leakage.
+        We fit the graph on training data, then apply it to validation + test.
 
-        Returns:
-            corr_matrix: (num_stocks, num_stocks) correlation matrix
-        """
-        # Remove stocks with constant returns (no variance)
-        valid_mask = np.std(returns, axis=1) > 1e-10
-        returns_filtered = returns[valid_mask]
+    Returns a DataFrame of shape (num_companies, num_companies).
+    Values range from -1 to +1.
+    """
+    # Use only training rows
+    train_end = int(len(close_df) * train_ratio)
+    train_prices = close_df.iloc[:train_end]
 
-        if returns_filtered.shape[0] < 2:
-            # Not enough stocks with variance
-            return np.eye(returns.shape[0])
+    # Convert prices → daily % returns before correlating.
+    # WHY RETURNS, NOT PRICES?
+    #   Prices drift upward over time (trend), so two random stocks both
+    #   growing would show high correlation even if unrelated.
+    #   Returns (% change day-to-day) remove that trend.
+    returns = train_prices.pct_change().dropna()
 
-        corr_matrix = np.corrcoef(returns_filtered)
+    corr_matrix = returns.corr()   # pandas computes all pairs at once
 
-        # Expand back to full matrix with zeros
-        full_corr = np.zeros((returns.shape[0], returns.shape[0]))
-        valid_indices = np.where(valid_mask)[0]
-        for i, vi in enumerate(valid_indices):
-            for j, vj in enumerate(valid_indices):
-                full_corr[vi, vj] = corr_matrix[i, j]
-
-        # Handle NaN values (e.g., when std=0)
-        full_corr = np.nan_to_num(full_corr, nan=0.0)
-
-        return full_corr
-
-    @staticmethod
-    def build_correlation_graph(returns, threshold=0.3, self_loops=True):
-        """
-        Build graph based on stock return correlations.
-
-        Args:
-            returns: (num_stocks, seq_len) stock returns
-            threshold: Minimum correlation to create an edge
-            self_loops: Whether to add self-loops to nodes
-
-        Returns:
-            edge_index: (2, num_edges) tensor of edge indices
-            edge_weight: (num_edges,) tensor of correlation strengths
-        """
-        corr_matrix = StockGraphBuilder.compute_correlation_matrix(returns)
-        num_stocks = corr_matrix.shape[0]
-
-        edge_list = []
-        edge_weights = []
-
-        for i in range(num_stocks):
-            for j in range(i + 1, num_stocks):
-                corr_val = corr_matrix[i, j]
-                if abs(corr_val) >= threshold:
-                    # Undirected graph - add both directions
-                    edge_list.append([i, j])
-                    edge_list.append([j, i])
-                    edge_weights.append(abs(corr_val))
-                    edge_weights.append(abs(corr_val))
-
-        # Handle sparse graphs
-        if len(edge_list) == 0:
-            print(f"Warning: No edges above threshold {threshold}. Creating minimal graph.")
-            # Use weaker threshold or create chain
-            edge_list = [[i, (i + 1) % num_stocks] for i in range(num_stocks)]
-            edge_weights = [0.1] * num_stocks
-
-        edge_index = torch.tensor(edge_list, dtype=torch.long).t().contiguous()
-        edge_weight = torch.tensor(edge_weights, dtype=torch.float)
-
-        if self_loops:
-            edge_index, edge_weight = add_self_loops(edge_index, edge_weight, num_nodes=num_stocks)
-
-        return edge_index, edge_weight
-
-    @staticmethod
-    def build_sector_graph(tickers, sector_mapping, self_loops=True):
-        """
-        Build graph where stocks in the same sector are connected.
-
-        Args:
-            tickers: List of ticker symbols in order
-            sector_mapping: Dict mapping ticker -> sector name
-            self_loops: Whether to add self-loops
-
-        Returns:
-            edge_index: (2, num_edges) tensor
-            edge_weight: (num_edges,) tensor (uniform weight per sector connection)
-        """
-        num_stocks = len(tickers)
-        ticker_to_idx = {t: i for i, t in enumerate(tickers)}
-
-        # Group stocks by sector
-        sector_stocks = {}
-        for ticker in tickers:
-            sector = sector_mapping.get(ticker, 'Unknown')
-            if sector not in sector_stocks:
-                sector_stocks[sector] = []
-            sector_stocks[sector].append(ticker)
-
-        edge_list = []
-        for sector, stocks in sector_stocks.items():
-            # Connect all pairs within sector
-            for i, t1 in enumerate(stocks):
-                idx1 = ticker_to_idx[t1]
-                for t2 in stocks[i + 1:]:
-                    idx2 = ticker_to_idx[t2]
-                    edge_list.append([idx1, idx2])
-                    edge_list.append([idx2, idx1])
-
-        if len(edge_list) == 0:
-            # Fallback: minimal spanning tree
-            edge_list = [[i, (i + 1) % num_stocks] for i in range(num_stocks)]
-
-        edge_index = torch.tensor(edge_list, dtype=torch.long).t().contiguous()
-        edge_weight = torch.ones(edge_index.shape[1], dtype=torch.float) * 0.5
-
-        if self_loops:
-            edge_index, edge_weight = add_self_loops(edge_index, edge_weight, num_nodes=num_stocks)
-
-        return edge_index, edge_weight
-
-    @staticmethod
-    def build_hybrid_graph(returns, tickers, sector_mapping, corr_threshold=0.3, sector_weight=0.3):
-        """
-        Build hybrid graph combining correlation and sector information.
-
-        Args:
-            returns: (num_stocks, seq_len) stock returns
-            tickers: List of tickers
-            sector_mapping: Dict mapping ticker -> sector
-            corr_threshold: Minimum correlation for edges
-            sector_weight: Weight for sector edges (correlation gets 1 - sector_weight)
-
-        Returns:
-            edge_index: (2, num_edges) tensor
-            edge_weight: (num_edges,) tensor
-        """
-        num_stocks = len(tickers)
-
-        # Get correlation graph
-        corr_edges = []
-        corr_weights = []
-        corr_matrix = StockGraphBuilder.compute_correlation_matrix(returns)
-
-        for i in range(num_stocks):
-            for j in range(i + 1, num_stocks):
-                corr_val = corr_matrix[i, j]
-                if abs(corr_val) >= corr_threshold:
-                    corr_edges.append([i, j])
-                    corr_edges.append([j, i])
-                    corr_weights.append(abs(corr_val) * (1 - sector_weight))
-                    corr_weights.append(abs(corr_val) * (1 - sector_weight))
-
-        # Get sector graph
-        sector_edges = []
-        ticker_to_idx = {t: i for i, t in enumerate(tickers)}
-
-        sector_stocks = {}
-        for ticker in tickers:
-            sector = sector_mapping.get(ticker, 'Unknown')
-            if sector not in sector_stocks:
-                sector_stocks[sector] = []
-            sector_stocks[sector].append(ticker)
-
-        for sector, stocks in sector_stocks.items():
-            for i, t1 in enumerate(stocks):
-                idx1 = ticker_to_idx[t1]
-                for t2 in stocks[i + 1:]:
-                    idx2 = ticker_to_idx[t2]
-                    sector_edges.append([idx1, idx2])
-                    sector_edges.append([idx2, idx1])
-
-        # Merge edges (combining correlation and sector)
-        edge_dict = {}
-
-        for edge, weight in zip(corr_edges, corr_weights):
-            key = (min(edge[0], edge[1]), max(edge[0], edge[1]))
-            if key not in edge_dict:
-                edge_dict[key] = []
-            edge_dict[key].append(weight)
-
-        for edge in sector_edges:
-            key = (min(edge[0], edge[1]), max(edge[0], edge[1]))
-            if key not in edge_dict:
-                edge_dict[key] = []
-            edge_dict[key].append(sector_weight)
-
-        # Create final edges
-        edge_list = []
-        edge_weights = []
-
-        for (i, j), weights in edge_dict.items():
-            edge_list.append([i, j])
-            edge_list.append([j, i])
-            # Average weights
-            avg_weight = sum(weights) / len(weights)
-            edge_weights.append(avg_weight)
-            edge_weights.append(avg_weight)
-
-        if len(edge_list) == 0:
-            edge_list = [[i, (i + 1) % num_stocks] for i in range(num_stocks)]
-            edge_weights = [0.1] * num_stocks
-
-        edge_index = torch.tensor(edge_list, dtype=torch.long).t().contiguous()
-        edge_weight = torch.tensor(edge_weights, dtype=torch.float)
-
-        edge_index, edge_weight = add_self_loops(edge_index, edge_weight, num_nodes=num_stocks)
-
-        return edge_index, edge_weight
-
-    @staticmethod
-    def get_graph_stats(edge_index, edge_weight, num_nodes):
-        """Compute graph statistics."""
-        stats = {
-            'num_nodes': num_nodes,
-            'num_edges': edge_index.shape[1],
-            'density': edge_index.shape[1] / (num_nodes * (num_nodes - 1)),
-            'avg_degree': edge_index.shape[1] / num_nodes,
-            'num_self_loops': torch.sum(edge_index[0] == edge_index[1]).item(),
-            'weight_mean': edge_weight.mean().item(),
-            'weight_std': edge_weight.std().item(),
-        }
-        return stats
+    print("\nCorrelation matrix (training period only):")
+    print(corr_matrix.round(2).to_string())
+    return corr_matrix
 
 
-class GraphDatabase:
-    """Manages precomputed graphs for different time periods."""
+# ── step 3: build edge list from correlation matrix ───────────────────────────
 
-    def __init__(self, cache_dir='data/graphs'):
-        self.cache_dir = cache_dir
-        os.makedirs(cache_dir, exist_ok=True)
+def build_edge_list(corr_matrix, threshold=CORRELATION_THRESHOLD):
+    """
+    Looks at every pair of companies.
+    If their correlation > threshold → draw a bidirectional edge.
 
-    def save_graph(self, name, edge_index, edge_weight, tickers):
-        """Save graph to disk."""
-        torch.save(edge_index, os.path.join(self.cache_dir, f'{name}_edge_index.pt'))
-        torch.save(edge_weight, os.path.join(self.cache_dir, f'{name}_edge_weight.pt'))
-        with open(os.path.join(self.cache_dir, f'{name}_tickers.json'), 'w') as f:
-            json.dump(tickers, f)
+    Returns:
+        edges        list of (node_i, node_j, weight) tuples
+        edge_index   numpy array shape (2, num_edges)
+        edge_weight  numpy array shape (num_edges,)
 
-    def load_graph(self, name):
-        """Load graph from disk."""
-        edge_index = torch.load(os.path.join(self.cache_dir, f'{name}_edge_index.pt'))
-        edge_weight = torch.load(os.path.join(self.cache_dir, f'{name}_edge_weight.pt'))
-        with open(os.path.join(self.cache_dir, f'{name}_tickers.json'), 'r') as f:
-            tickers = json.load(f)
-        return edge_index, edge_weight, tickers
+    Example output for AAPL(0)↔MSFT(1) with corr=0.87:
+        edges = [(0, 1, 0.87), (1, 0, 0.87), ...]
+                  ↑from  ↑to   ↑strength
+    """
 
-    def has_graph(self, name):
-        """Check if graph exists in cache."""
-        return os.path.exists(os.path.join(self.cache_dir, f'{name}_edge_index.pt'))
+    edges = []   # will hold (from_node, to_node, weight) tuples
+
+    num_companies = len(COMPANIES)
+
+    print(f"\nBuilding edges (threshold = {threshold}):")
+    print("-" * 50)
+
+    for i in range(num_companies):
+        for j in range(num_companies):
+            if i == j:
+                continue   # skip self-loops (a company connected to itself)
+
+            ticker_i = COMPANIES[i]
+            ticker_j = COMPANIES[j]
+            corr = corr_matrix.loc[ticker_i, ticker_j]
+
+            if corr > threshold:
+                edges.append((i, j, float(corr)))
+                # Note: we add both (i→j) AND (j→i) separately
+                # because we iterate over all ordered pairs.
+                # When i=0,j=1 we add 0→1
+                # When i=1,j=0 we add 1→0  ← that's the reverse direction
+                # So every connection is automatically bidirectional!
+
+    # Print a summary of what edges were created
+    seen_pairs = set()
+    for (i, j, w) in edges:
+        pair = (min(i,j), max(i,j))
+        if pair not in seen_pairs:
+            seen_pairs.add(pair)
+            print(f"  EDGE: {COMPANIES[i]:4s} ↔ {COMPANIES[j]:4s}  "
+                  f"correlation = {w:.3f}  ✓ above threshold")
+
+    # Pairs NOT connected
+    all_pairs = set()
+    for i in range(num_companies):
+        for j in range(i+1, num_companies):
+            all_pairs.add((i, j))
+    skipped = all_pairs - seen_pairs
+    for (i, j) in skipped:
+        corr = corr_matrix.loc[COMPANIES[i], COMPANIES[j]]
+        print(f"  SKIP: {COMPANIES[i]:4s} ↔ {COMPANIES[j]:4s}  "
+              f"correlation = {corr:.3f}  ✗ below threshold")
+
+    # Convert list of tuples → numpy arrays that PyTorch Geometric expects
+    if len(edges) == 0:
+        raise ValueError(
+            f"No edges created! Lower the threshold (currently {threshold})."
+        )
+
+    from_nodes = np.array([e[0] for e in edges], dtype=np.int64)
+    to_nodes   = np.array([e[1] for e in edges], dtype=np.int64)
+    weights    = np.array([e[2] for e in edges], dtype=np.float32)
+
+    edge_index  = np.stack([from_nodes, to_nodes], axis=0)  # shape: (2, num_edges)
+    edge_weight = weights                                     # shape: (num_edges,)
+
+    print(f"\nTotal directed edges : {len(edges)}")
+    print(f"  (each bidirectional connection = 2 directed edges)")
+    print(f"edge_index  shape : {edge_index.shape}   "
+          f"← [from_nodes ; to_nodes]")
+    print(f"edge_weight shape : {edge_weight.shape}  "
+          f"← correlation strengths")
+
+    return edges, edge_index, edge_weight
+
+
+# ── step 4: save the graph ────────────────────────────────────────────────────
+
+def save_graph(edge_index, edge_weight, corr_matrix, data_dir=DATA_DIR):
+    """Saves edge_index and edge_weight to disk for use by the model."""
+
+    os.makedirs(data_dir, exist_ok=True)
+
+    np.save(os.path.join(data_dir, "edge_index.npy"),  edge_index)
+    np.save(os.path.join(data_dir, "edge_weight.npy"), edge_weight)
+    corr_matrix.to_csv(os.path.join(data_dir, "correlation_matrix.csv"))
+
+    print(f"\nSaved to {data_dir}/:")
+    print("  edge_index.npy   — which nodes are connected")
+    print("  edge_weight.npy  — how strongly")
+    print("  correlation_matrix.csv — full matrix for inspection")
+
+
+def load_graph(data_dir=DATA_DIR):
+    """Loads saved graph files. Call this from model/train scripts."""
+    edge_index  = np.load(os.path.join(data_dir, "edge_index.npy"))
+    edge_weight = np.load(os.path.join(data_dir, "edge_weight.npy"))
+    return edge_index, edge_weight
+
+
+# ── step 5: visualise the graph ───────────────────────────────────────────────
+
+def visualize_graph(edges, corr_matrix, threshold=CORRELATION_THRESHOLD, data_dir=DATA_DIR):
+    """
+    Draws the graph as a picture:
+      - Circles = nodes (companies)
+      - Lines   = edges (connections)
+      - Line thickness and colour = correlation strength
+    """
+
+    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+    fig.suptitle("Company graph — nodes & bidirectional edges", fontsize=14)
+
+    # ── LEFT: the actual graph ──────────────────────────────────────────────
+    ax = axes[0]
+    ax.set_aspect("equal")
+    ax.axis("off")
+    ax.set_title(f"Graph (threshold = {threshold})", fontsize=11)
+
+    # Pentagon layout — place 5 nodes evenly around a circle
+    num = len(COMPANIES)
+    angles = [90 + i * (360 / num) for i in range(num)]   # degrees
+    radius = 1.5
+    pos = {}   # node positions  {ticker: (x, y)}
+    for i, ticker in enumerate(COMPANIES):
+        angle_rad = np.deg2rad(angles[i])
+        pos[ticker] = (radius * np.cos(angle_rad), radius * np.sin(angle_rad))
+
+    # Draw edges first (so nodes appear on top)
+    seen_pairs = set()
+    for (i, j, weight) in edges:
+        pair = (min(i,j), max(i,j))
+        if pair in seen_pairs:
+            continue   # draw each undirected edge only once
+        seen_pairs.add(pair)
+
+        ti, tj = COMPANIES[i], COMPANIES[j]
+        x_vals = [pos[ti][0], pos[tj][0]]
+        y_vals = [pos[ti][1], pos[tj][1]]
+
+        # Thickness and colour encode the correlation strength
+        lw    = 1 + (weight - threshold) * 8    # thicker = stronger
+        alpha = 0.4 + (weight - threshold) * 1.2
+        color = "#7F77DD" if weight > 0.75 else "#888780"
+
+        ax.plot(x_vals, y_vals, color=color, linewidth=lw,
+                alpha=min(alpha, 0.9), solid_capstyle="round")
+
+        # Label the edge with the correlation value
+        mx = (pos[ti][0] + pos[tj][0]) / 2
+        my = (pos[ti][1] + pos[tj][1]) / 2
+        ax.text(mx, my, f"{weight:.2f}", fontsize=8, ha="center", va="center",
+                color=color, fontweight="bold",
+                bbox=dict(boxstyle="round,pad=0.1", fc="white", ec="none", alpha=0.7))
+
+        # Draw arrowheads on both ends to show bidirectionality
+        for (src, dst) in [(ti, tj), (tj, ti)]:
+            dx = pos[dst][0] - pos[src][0]
+            dy = pos[dst][1] - pos[src][1]
+            dist = np.sqrt(dx**2 + dy**2)
+            # Arrow tip just outside the destination node circle
+            tip_x = pos[dst][0] - dx / dist * 0.28
+            tip_y = pos[dst][1] - dy / dist * 0.28
+            ax.annotate("", xy=(tip_x, tip_y),
+                        xytext=(tip_x - dx/dist*0.001, tip_y - dy/dist*0.001),
+                        arrowprops=dict(arrowstyle="-|>", color=color,
+                                        lw=0.8, mutation_scale=12))
+
+    # Draw nodes (coloured circles with company names)
+    sector_color = {"AAPL": "#EEEDFE", "MSFT": "#EEEDFE",
+                    "JPM":  "#E1F5EE", "GS":   "#E1F5EE",
+                    "JNJ":  "#FAEEDA"}
+    border_color = {"AAPL": "#7F77DD", "MSFT": "#7F77DD",
+                    "JPM":  "#1D9E75", "GS":   "#1D9E75",
+                    "JNJ":  "#BA7517"}
+    text_color   = {"AAPL": "#3C3489", "MSFT": "#3C3489",
+                    "JPM":  "#085041", "GS":   "#085041",
+                    "JNJ":  "#633806"}
+
+    for ticker, (x, y) in pos.items():
+        circle = plt.Circle((x, y), 0.27, color=sector_color[ticker],
+                             ec=border_color[ticker], lw=2, zorder=3)
+        ax.add_patch(circle)
+        ax.text(x, y+0.04, ticker, ha="center", va="center", fontsize=10,
+                fontweight="bold", color=text_color[ticker], zorder=4)
+        ax.text(x, y-0.09, "node", ha="center", va="center", fontsize=7,
+                color=text_color[ticker], zorder=4)
+
+    ax.set_xlim(-2.2, 2.2)
+    ax.set_ylim(-2.2, 2.2)
+
+    # Legend
+    strong = mpatches.Patch(color="#7F77DD", label="Strong edge (corr > 0.75)")
+    medium = mpatches.Patch(color="#888780", label=f"Medium edge (corr {threshold}–0.75)")
+    ax.legend(handles=[strong, medium], loc="lower center",
+              fontsize=8, framealpha=0.8)
+
+    # ── RIGHT: correlation heatmap ──────────────────────────────────────────
+    ax2 = axes[1]
+    ax2.set_title("Correlation matrix\n(values used to decide edges)", fontsize=11)
+    im = ax2.imshow(corr_matrix.values, cmap="RdYlGn", vmin=0, vmax=1)
+
+    ax2.set_xticks(range(num))
+    ax2.set_yticks(range(num))
+    ax2.set_xticklabels(COMPANIES, fontsize=9)
+    ax2.set_yticklabels(COMPANIES, fontsize=9)
+
+    for i in range(num):
+        for j in range(num):
+            val = corr_matrix.values[i, j]
+            # Put a box around cells that become edges
+            if i != j and val > threshold:
+                ax2.add_patch(plt.Rectangle((j-0.5, i-0.5), 1, 1,
+                              fill=False, edgecolor="#7F77DD", lw=2))
+            ax2.text(j, i, f"{val:.2f}", ha="center", va="center",
+                     fontsize=9, fontweight="bold" if val > threshold else "normal",
+                     color="white" if val < 0.3 else "black")
+
+    plt.colorbar(im, ax=ax2, fraction=0.046)
+    ax2.set_xlabel("Purple border = edge created", fontsize=8, color="#7F77DD")
+
+    plt.tight_layout()
+    out_path = os.path.join(data_dir, "graph.png")
+    plt.savefig(out_path, dpi=130, bbox_inches="tight")
+    print(f"\nGraph visualisation saved → {out_path}")
+    print("Open that file to see your nodes and edges!")
+
+
+# ── main ──────────────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+
+    print("\n" + "=" * 60)
+    print("  LSTM-GNN — Graph Construction (nodes + edges)")
+    print("=" * 60 + "\n")
+
+    # 1. Load close prices
+    close_df = load_close_prices()
+
+    # 2. Compute correlation (training data only)
+    corr_matrix = compute_correlation(close_df)
+
+    # 3. Build edge list
+    edges, edge_index, edge_weight = build_edge_list(corr_matrix)
+
+    # 4. Save
+    save_graph(edge_index, edge_weight, corr_matrix)
+
+    # 5. Visualise
+    visualize_graph(edges, corr_matrix)
+
+    # 6. Print what the GNN will actually receive
+    print("\n" + "=" * 60)
+    print("  What the GNN receives (raw arrays):")
+    print("=" * 60)
+    print("\nedge_index (shape 2 × num_edges):")
+    print("  Row 0 = FROM node:  ", edge_index[0])
+    print("  Row 1 = TO   node:  ", edge_index[1])
+    print("\n  Meaning (decode with COMPANY_INDEX):")
+    for k in range(edge_index.shape[1]):
+        fr = COMPANIES[edge_index[0, k]]
+        to = COMPANIES[edge_index[1, k]]
+        w  = edge_weight[k]
+        print(f"    edge {k:2d}: {fr} → {to}  (weight {w:.3f})")
+
+    print("\n" + "=" * 60)
+    print("  Done! Next: run  python src/model.py")
+    print("=" * 60 + "\n")
